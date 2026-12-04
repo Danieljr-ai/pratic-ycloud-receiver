@@ -1,4 +1,4 @@
-# Pratic Contabilidade — YCloud WhatsApp receiver (v0.2.0)
+# Pratic Contabilidade — YCloud WhatsApp receiver (v0.2.1)
 
 Receives YCloud **plain-webhook** events for the Pratic WhatsApp channel
 (+55 98 99152-8900, WABA 331166184833907, Connected in YCloud), replies to
@@ -7,7 +7,8 @@ the customer and forwards to staff via the YCloud Messages API.
 **No External Agent.** The External Agent path requires YCloud Pro
 (US$89/month annual) and was declined on 2026-12-04. This receiver uses
 the free path: webhook endpoint `POST /v2/webhookEndpoints` with events
-`whatsapp.inbound_message.received` + `whatsapp.message.updated`, and
+`whatsapp.inbound_message.received` + `whatsapp.message.updated` +
+`whatsapp.smb.history` + `whatsapp.smb.message.created`, and
 sends via `POST /v2/whatsapp/messages`. It does not send email.
 
 ## What it does
@@ -17,7 +18,7 @@ sends via `POST /v2/whatsapp/messages`. It does not send email.
   `YCLOUD_SIGNING_SECRET`, 5-minute tolerance, constant-time compare).
   Returns `2xx` immediately, then processes async. A send failure never
   crashes the webhook and never changes the 2xx already sent.
-- `GET /health` — `{"ok":true, "version":"0.2.0", "signing_configured":...,
+- `GET /health` — `{"ok":true, "version":"0.2.1", "signing_configured":...,
   "outbound_configured":...}`.
 - Dedupe by `(botId, event.id)`, persisted in `data/dedupe.json`
   (last 10k keys). Duplicates return `200 {"duplicate":true}` and are
@@ -31,6 +32,39 @@ sends via `POST /v2/whatsapp/messages`. It does not send email.
 - Handles `whatsapp.inbound_message.received` and, for compatibility,
   `inbox.message.created` (inbound + actionable only). Other events are
   logged and ignored.
+
+### Coexistence (SMB) events — why v0.2.1 exists
+
+The Pratic number (+55 98 99152-8900) is a WhatsApp Business App number
+connected via Coexistence, so inbound customer messages do **not** arrive
+as `whatsapp.inbound_message.received`. They arrive as
+`whatsapp.smb.history` (and `whatsapp.smb.message.created`), with the
+customer text in `whatsappInboundMessage.text.body`. That is why the
+first live test (2026-12-04) produced no reply: the webhook was only
+subscribed to the plain event. The webhook endpoint is now also
+subscribed to `whatsapp.smb.history` + `whatsapp.smb.message.created`.
+
+SMB events need filtering, because a single conversation sync delivers
+several chunks:
+
+- `whatsapp.smb.history` **with** `whatsappInboundMessage.text.body` —
+  a real inbound customer message: classify, reply, forward, log to
+  `sends.jsonl`, track last-inbound for the 24h window, exactly like
+  the plain event.
+- `whatsapp.smb.history` **without** `whatsappInboundMessage` —
+  a progress-only sync chunk: return `200`, log as `ignored`, send
+  nothing.
+- `whatsapp.smb.history` / `whatsapp.smb.message.created` carrying only
+  `whatsappMessage` — an outbound message (sent from the app): return
+  `200`, log as `ignored`, send nothing.
+- Any event whose sender is the business number itself
+  (`from: 5598991528900`) — never reply to own messages.
+- `whatsapp.smb.message.created` is only treated as inbound when it
+  carries an inbound `whatsappInboundMessage` with text; otherwise it
+  is ignored the same way.
+
+Source: YCloud docs, WhatsApp Business App history message webhook
+examples (https://docs.ycloud.com/en/api-reference/guides/examples/webhook-examples/whatsapp-business-app-history-message-webhook-examples).
 
 ### Routing and exact texts (confirmed by Daniel, 2026-12-04)
 
@@ -96,6 +130,31 @@ only (`test-secret-123`, `fake-test-key-NOT-REAL`) and test data lives in
 
 ## Tests run (2026-12-04, local, fake signed payloads + mocked YCloud API)
 
+### v0.2.1 — SMB (Coexistence) handling
+
+Test script: `/tmp/test_smb.mjs` (mock YCloud on 127.0.0.1:18789,
+receiver on 127.0.0.1:18788, fake key/secret, staff last-inbound seeded
+before startup so forwards are attempted). **No real WhatsApp message
+was sent.** All 20 checks passed:
+
+1. `whatsapp.smb.history` inbound "Preciso de uma nota fiscal" → `200`,
+   exactly 2 sends: reply to the customer (names Liana / nota fiscal)
+   + forward to Liana (5598991300018), both with `from: 5598991528900`
+   and the `X-API-Key` header, logged as `sent`.
+2. Same smb event re-sent → `200 {"duplicate":true}`, no second send.
+3. `whatsapp.smb.history` progress-only (no `whatsappInboundMessage`)
+   → `200`, no sends, logged as `ignored`.
+4. `whatsapp.smb.history` outbound (`whatsappMessage` only) → `200`,
+   no sends, logged as `ignored`.
+5. `whatsapp.smb.message.created` inbound "folha de pagamento e FGTS"
+   → `200`, reply + forward to Sol (5598988693785), 2 sends.
+6. Self-message (`from` = business number) → `200`, no sends.
+7. `GET /health` → version `0.2.1`, `outbound_configured:true`,
+   `signing_configured:true`; `decisions.jsonl`/`sends.jsonl` contain
+   the expected entries (4 `sent`).
+
+### v0.2.0
+
 Test script: `/tmp/test_receiver.mjs` (mock YCloud on 127.0.0.1, receiver
 on 127.0.0.1:18787, fake key/secret). **No real WhatsApp message was
 sent.** All 23 checks passed:
@@ -128,7 +187,9 @@ sent.** All 23 checks passed:
   `Danieljr-ai/pratic-ycloud-receiver` (branch `main`).
 - Webhook endpoint (YCloud API, id `6b13206ac90cac277d8653f7`, status
   `active`): `https://pratic-ycloud-receiver.onrender.com/webhook/ycloud`,
-  events `whatsapp.inbound_message.received` + `whatsapp.message.updated`.
+  events `whatsapp.inbound_message.received` + `whatsapp.message.updated`
+  + `whatsapp.smb.history` + `whatsapp.smb.message.created` (SMB events
+  added 2026-12-04 after the first live test produced no reply).
 - Env vars set on Render: `YCLOUD_API_KEY`, `YCLOUD_SIGNING_SECRET`.
   Health reports `signing_configured:true`.
 - See `DEPLOY_RENDER.md` for the deploy steps.

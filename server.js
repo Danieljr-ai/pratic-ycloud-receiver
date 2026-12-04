@@ -1,4 +1,4 @@
-// Pratic Contabilidade — YCloud WhatsApp webhook receiver (v0.2.0)
+// Pratic Contabilidade — YCloud WhatsApp webhook receiver (v0.2.1)
 // Node.js, stdlib only (no dependencies). No credentials in this file.
 // Receives plain-webhook YCloud events (NO External Agent — External Agent
 // requires YCloud Pro US$89/mo; Daniel chose the free webhook+API path on
@@ -177,7 +177,12 @@ function extractInboundText(event) {
   // External Agent shape: inbox.message.created
   const inbound = event?.inboxMessage?.inbound;
   if (inbound?.content?.text?.body) return inbound.content.text.body;
-  // Plain webhook shape: whatsapp.inbound_message.received
+  // Plain webhook shape: whatsapp.inbound_message.received, and the
+  // Coexistence (SMB) shapes whatsapp.smb.history and
+  // whatsapp.smb.message.created — all carry the customer text in
+  // whatsappInboundMessage.text.body. Progress-only smb.history chunks
+  // have NO whatsappInboundMessage, and outbound chunks carry
+  // whatsappMessage instead, so both return null here.
   if (event?.whatsappInboundMessage?.text?.body) return event.whatsappInboundMessage.text.body;
   return null;
 }
@@ -296,10 +301,29 @@ async function processEventAsync(event, meta) {
     const nowMs = Date.now();
     let decision = null;
 
-    const isInbound = type === 'whatsapp.inbound_message.received'
-      || (type === 'inbox.message.created'
-        && event.inboxMessage?.direction === 'inbound'
-        && event.inboxMessage?.actionable === true);
+    // Inbound customer message? Accept:
+    //  - whatsapp.inbound_message.received (plain webhook)
+    //  - inbox.message.created, inbound + actionable only (External Agent)
+    //  - whatsapp.smb.history with a present whatsappInboundMessage.text.body
+    //    (Coexistence / WhatsApp Business App number — this is how inbound
+    //    messages arrive for +55 98 99152-8900; progress-only smb.history
+    //    chunks have NO whatsappInboundMessage and are ignored below)
+    //  - whatsapp.smb.message.created, but only if it carries an inbound
+    //    whatsappInboundMessage with text (outbound/app messages are ignored)
+    // Never reply to a message from the business number itself.
+    const inboundText = extractInboundText(event);
+    const inboundFrom = extractInboundFrom(event);
+    const isInbound = Boolean(inboundText)
+      && inboundFrom
+      && inboundFrom !== BUSINESS_FROM
+      && (
+        type === 'whatsapp.inbound_message.received'
+        || type === 'whatsapp.smb.history'
+        || type === 'whatsapp.smb.message.created'
+        || (type === 'inbox.message.created'
+          && event.inboxMessage?.direction === 'inbound'
+          && event.inboxMessage?.actionable === true)
+      );
 
     if (isInbound) {
       const text = extractInboundText(event);
@@ -387,6 +411,20 @@ async function processEventAsync(event, meta) {
           status: 'pending_manual_email',
         };
       }
+    } else if (type === 'whatsapp.smb.history' || type === 'whatsapp.smb.message.created') {
+      // Not a customer inbound: progress-only smb.history chunk (no
+      // whatsappInboundMessage), an outbound chunk (carries whatsappMessage
+      // instead of whatsappInboundMessage), or a message from the business
+      // number itself. Never reply to any of these.
+      let reason;
+      if (inboundFrom === BUSINESS_FROM) {
+        reason = `from=${inboundFrom} (business number itself) — never reply to own messages`;
+      } else if (!inboundText) {
+        reason = 'no whatsappInboundMessage.text.body — progress-only chunk or outbound message (whatsappMessage only), ignored';
+      } else {
+        reason = `event type ${type} did not qualify as inbound`;
+      }
+      decision = { topic: 'ignored', reason };
     } else if (type === 'inbox.message.created') {
       const msg = event.inboxMessage;
       decision = { topic: 'ignored', reason: `direction=${msg?.direction} actionable=${msg?.actionable} — only inbound+actionable messages are routed` };
@@ -408,7 +446,7 @@ const server = http.createServer((req, res) => {
     res.end(JSON.stringify({
       ok: true,
       service: 'pratic-ycloud-receiver',
-      version: '0.2.0',
+      version: '0.2.1',
       skeleton: false,
       outbound: true,
       signing_configured: Boolean(SIGNING_SECRET),

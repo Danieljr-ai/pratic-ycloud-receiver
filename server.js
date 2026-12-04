@@ -1,16 +1,25 @@
-// Pratic Contabilidade — YCloud WhatsApp External Agent webhook receiver (SKELETON)
+// Pratic Contabilidade — YCloud WhatsApp webhook receiver (v0.2.0)
 // Node.js, stdlib only (no dependencies). No credentials in this file.
-// Receives YCloud events, verifies YCloud-Signature, dedupes, returns 2xx fast,
-// and logs an async routing-decision stub. It does NOT call YCloud APIs yet
-// (no YCLOUD_API_KEY wired) and does NOT send any WhatsApp/email.
+// Receives plain-webhook YCloud events (NO External Agent — External Agent
+// requires YCloud Pro US$89/mo; Daniel chose the free webhook+API path on
+// 2026-12-04), verifies YCloud-Signature, dedupes, returns 2xx fast, then
+// asynchronously replies to the customer and forwards to staff via the
+// YCloud Messages API. It never sends email.
 //
 // Env:
 //   PORT                  default 8787
 //   HOST                  default 0.0.0.0
-//   YCLOUD_SIGNING_SECRET signing secret from the YCloud External Agent page
-//                         (if unset, events are accepted but marked unverified —
-//                          set it before any production use)
-//   DATA_DIR              default ./data (events.jsonl, decisions.jsonl, dedupe.json)
+//   YCLOUD_SIGNING_SECRET signing secret from the YCloud webhook endpoint
+//                         (Developers/API: POST /v2/webhookEndpoints returns
+//                          `secret`; if unset, events are accepted but marked
+//                          unverified — set it before any production use)
+//   YCLOUD_API_KEY        YCloud account API key (Developers > API key in
+//                         console; needs 2FA to reveal). Required to send.
+//                         If unset, sends are logged as skipped, never attempted.
+//   YCLOUD_API_BASE       default https://api.ycloud.com — override only for
+//                         local tests (e.g. http://127.0.0.1:PORT mock server)
+//   DATA_DIR              default ./data (events.jsonl, decisions.jsonl,
+//                         dedupe.json, sends.jsonl, last_inbound.json)
 
 const http = require('node:http');
 const crypto = require('node:crypto');
@@ -20,16 +29,25 @@ const path = require('node:path');
 const PORT = parseInt(process.env.PORT || '8787', 10);
 const HOST = process.env.HOST || '0.0.0.0';
 const SIGNING_SECRET = process.env.YCLOUD_SIGNING_SECRET || '';
+const API_KEY = process.env.YCLOUD_API_KEY || '';
+const API_BASE = (process.env.YCLOUD_API_BASE || 'https://api.ycloud.com').replace(/\/$/, '');
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const SIGNATURE_TOLERANCE_S = 5 * 60;
+const WINDOW_MS = 24 * 60 * 60 * 1000; // Meta 24h customer-service window
+const BUSINESS_FROM = '5598991528900'; // Pratic WhatsApp Business number
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 const EVENTS_LOG = path.join(DATA_DIR, 'events.jsonl');
 const DECISIONS_LOG = path.join(DATA_DIR, 'decisions.jsonl');
+const SENDS_LOG = path.join(DATA_DIR, 'sends.jsonl');
 const DEDUPE_FILE = path.join(DATA_DIR, 'dedupe.json');
+const LAST_INBOUND_FILE = path.join(DATA_DIR, 'last_inbound.json');
 
 if (!SIGNING_SECRET) {
   console.warn('[warn] YCLOUD_SIGNING_SECRET is not set — signatures will NOT be verified. Set it before production use.');
+}
+if (!API_KEY) {
+  console.warn('[warn] YCLOUD_API_KEY is not set — outbound sends will be logged as skipped. Set it before production use.');
 }
 
 // --- dedupe state (persisted) ------------------------------------------------
@@ -46,6 +64,28 @@ function markSeen(key) {
   fs.writeFileSync(DEDUPE_FILE, JSON.stringify(arr));
 }
 
+// --- last-inbound tracking (persisted) ---------------------------------------
+// Maps a sender's E.164 number -> epoch ms of their last inbound message.
+// Used to verify the Meta 24h customer-service window before sending
+// free-form text. No approved templates exist yet, so a free-form send
+// outside the window is skipped, never attempted.
+let lastInbound = {};
+try {
+  lastInbound = JSON.parse(fs.readFileSync(LAST_INBOUND_FILE, 'utf8'));
+} catch { /* first run */ }
+function saveLastInbound() {
+  fs.writeFileSync(LAST_INBOUND_FILE, JSON.stringify(lastInbound));
+}
+function recordInbound(from, tsMs) {
+  if (!from || !tsMs) return;
+  lastInbound[from] = tsMs;
+  saveLastInbound();
+}
+function withinWindow(number, nowMs) {
+  const ts = lastInbound[number];
+  return typeof ts === 'number' && (nowMs - ts) <= WINDOW_MS;
+}
+
 // --- helpers -----------------------------------------------------------------
 function appendJsonl(file, obj) {
   fs.appendFileSync(file, JSON.stringify(obj) + '\n');
@@ -57,6 +97,12 @@ function normalize(text) {
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '');
 }
+
+// Staff destinations (confirmed by Daniel, 2026-12-04). E.164 with +55.
+const STAFF = {
+  notas: { name: 'Liana', to: '5598991300018' }, // 98 99130-0018
+  folha: { name: 'Sol', to: '5598988693785' },   // 98 98869-3785
+};
 
 // Routing table (confirmed by Daniel, 2026-12-04).
 //   notas fiscais            -> Liana, WhatsApp +55 98 99130-0018
@@ -78,6 +124,7 @@ function classify(text) {
     return {
       topic: 'notas',
       destination: 'Liana — WhatsApp +55 98 99130-0018',
+      forward_to: STAFF.notas,
       next_step: 'Responder ao cliente confirmando recebimento e encaminhar a solicitacao para Liana via WhatsApp.',
     };
   }
@@ -85,6 +132,7 @@ function classify(text) {
     return {
       topic: 'folha',
       destination: 'Sol — WhatsApp +55 98 98869-3785',
+      forward_to: STAFF.folha,
       next_step: 'Responder ao cliente confirmando recebimento e encaminhar a solicitacao para Sol via WhatsApp.',
     };
   }
@@ -92,7 +140,8 @@ function classify(text) {
     return {
       topic: 'recalculo_guia',
       destination: 'email praticcontabilidade@hotmail.com (LOG ONLY — receiver nao envia email)',
-      next_step: 'Responder ao cliente confirmando recebimento; encaminhamento por email e feito fora deste receiver (a implementar).',
+      pending_email: { to: 'praticcontabilidade@hotmail.com', subject: 'Recalculo de guia — WhatsApp Pratic' },
+      next_step: 'Responder ao cliente confirmando recebimento; encaminhamento por email e feito fora deste receiver.',
     };
   }
   return {
@@ -102,6 +151,28 @@ function classify(text) {
   };
 }
 
+// Exact reply texts sent to the customer (pt-BR). Keep short and factual.
+function replyText(topic) {
+  switch (topic) {
+    case 'notas':
+      return 'Olá! Recebemos seu pedido de emissão de nota fiscal. Já encaminhamos para a Liana, responsável pelas notas, e ela vai dar sequência. Qualquer dúvida, pode responder aqui. — Pratic Contabilidade';
+    case 'folha':
+      return 'Olá! Recebemos sua solicitação de folha de pagamento. Já encaminhamos para a Sol, responsável pela folha, e ela vai dar sequência. Qualquer dúvida, pode responder aqui. — Pratic Contabilidade';
+    case 'recalculo_guia':
+      return 'Olá! Recebemos seu pedido de recálculo de guia. Já registramos aqui no escritório e vamos retornar com a guia recalculada. Qualquer dúvida, pode responder aqui. — Pratic Contabilidade';
+    case 'certificado':
+      return 'Olá! Aqui é da Pratic Contabilidade, sim, emitimos certificado digital. Para começar, me diga: é para CPF ou CNPJ? E o modelo A1, por 1 ou 2 anos? Os valores do A1 (arquivo, 1 ano) são: e-CPF R$150 e e-CNPJ R$230. — Pratic Contabilidade';
+    default:
+      return 'Olá! Recebemos sua mensagem. Pode me contar um pouco mais sobre o que você precisa? Assim encaminho para a pessoa certa aqui na Pratic Contabilidade.';
+  }
+}
+
+// Exact forward text sent to the staff member's personal WhatsApp.
+function forwardText(topic, from, originalText) {
+  const label = topic === 'notas' ? 'novo pedido de nota fiscal' : 'nova solicitação de folha de pagamento';
+  return `Pratic — ${label}\nDe: ${from}\nMensagem: "${originalText || ''}"\nEncaminhado automaticamente. Responda ao cliente pelo WhatsApp da Pratic.`;
+}
+
 function extractInboundText(event) {
   // External Agent shape: inbox.message.created
   const inbound = event?.inboxMessage?.inbound;
@@ -109,6 +180,84 @@ function extractInboundText(event) {
   // Plain webhook shape: whatsapp.inbound_message.received
   if (event?.whatsappInboundMessage?.text?.body) return event.whatsappInboundMessage.text.body;
   return null;
+}
+
+function extractInboundFrom(event) {
+  const inbound = event?.inboxMessage?.inbound;
+  if (inbound?.from) return inbound.from;
+  if (event?.inboxMessage?.from) return event.inboxMessage.from;
+  if (event?.whatsappInboundMessage?.from) return event.whatsappInboundMessage.from;
+  return null;
+}
+
+function extractInboundTs(event, fallbackMs) {
+  const raw = event?.whatsappInboundMessage?.sendTime
+    || event?.inboxMessage?.inbound?.sendTime
+    || event?.createTime;
+  const ms = raw ? Date.parse(raw) : NaN;
+  return Number.isFinite(ms) ? ms : fallbackMs;
+}
+
+// --- outbound: YCloud Messages API -------------------------------------------
+// POST {API_BASE}/v2/whatsapp/messages, header X-API-Key, body
+// {from:"5598991528900", to:"<E.164>", type:"text", text:{body:"..."}}.
+// Free-form text is only allowed inside the 24h customer-service window.
+// Every attempt (sent / skipped / failed) is logged to data/sends.jsonl.
+async function sendWhatsApp({ kind, to, body, eventId, topic }) {
+  const entry = {
+    at: new Date().toISOString(),
+    event_id: eventId || null,
+    kind,
+    to,
+    topic: topic || null,
+    body,
+    status: null,
+    http_status: null,
+    message_id: null,
+    error: null,
+  };
+  if (!API_KEY) {
+    entry.status = 'skipped_no_api_key';
+    entry.error = 'YCLOUD_API_KEY is not set';
+    appendJsonl(SENDS_LOG, entry);
+    console.warn(`[send] skipped (${kind} -> ${to}): no API key`);
+    return entry;
+  }
+  try {
+    const res = await fetch(`${API_BASE}/v2/whatsapp/messages`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'X-API-Key': API_KEY,
+      },
+      body: JSON.stringify({
+        from: BUSINESS_FROM,
+        to,
+        type: 'text',
+        text: { body },
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    entry.http_status = res.status;
+    let payload = null;
+    try { payload = await res.json(); } catch { /* non-JSON body */ }
+    entry.message_id = payload?.id || payload?.messageId || payload?.data?.id || null;
+    if (res.ok) {
+      entry.status = 'sent';
+      entry.response = payload;
+    } else {
+      entry.status = 'failed';
+      entry.error = payload?.error?.message || payload?.message || `HTTP ${res.status}`;
+      entry.response = payload;
+    }
+  } catch (err) {
+    entry.status = 'failed';
+    entry.error = err.message || String(err);
+  }
+  appendJsonl(SENDS_LOG, entry);
+  console.log(`[send] ${entry.status} (${kind} -> ${to}): ${entry.error || entry.message_id || ''}`);
+  return entry;
 }
 
 function verifySignature(rawBody, header) {
@@ -132,46 +281,122 @@ function verifySignature(rawBody, header) {
   return { ok: true, verified: true };
 }
 
-// Async work after the 2xx: classify + log the routing decision. No outbound calls.
-function processEventAsync(event, meta) {
+// Async work after the 2xx: classify, reply, forward, log. A send failure
+// never crashes the webhook — it is logged in data/sends.jsonl and the
+// event is already answered 2xx. Sends never repeat for the same event:
+// the dedupe check in the webhook handler runs before this function, so a
+// duplicate event never reaches here.
+async function processEventAsync(event, meta) {
   try {
     const record = { received_at: new Date().toISOString(), ...meta, event };
     appendJsonl(EVENTS_LOG, record);
 
     const type = event?.type || event?.eventType || 'unknown';
+    const eventId = event?.id || null;
+    const nowMs = Date.now();
     let decision = null;
-    if (type === 'inbox.message.created') {
-      const msg = event.inboxMessage;
-      const direction = msg?.direction;
-      const actionable = msg?.actionable;
-      if (direction === 'inbound' && actionable === true) {
-        const text = extractInboundText(event);
-        const from = msg?.inbound?.from || msg?.from || event?.whatsappInboundMessage?.from || null;
-        decision = {
-          ...classify(text),
-          dialogId: event.dialogId || msg?.dialogId || null,
-          conversationId: event.conversationId || null,
-          from,
-          text,
-          action: 'STUB ONLY — no reply/forward sent (no YCLOUD_API_KEY wired)',
-        };
-      } else {
-        decision = { topic: 'ignored', reason: `direction=${direction} actionable=${actionable} — only inbound+actionable messages are routed` };
-      }
-    } else if (type === 'whatsapp.inbound_message.received') {
+
+    const isInbound = type === 'whatsapp.inbound_message.received'
+      || (type === 'inbox.message.created'
+        && event.inboxMessage?.direction === 'inbound'
+        && event.inboxMessage?.actionable === true);
+
+    if (isInbound) {
       const text = extractInboundText(event);
+      const from = extractInboundFrom(event);
+      const sentAtMs = extractInboundTs(event, nowMs);
+      // The inbound message itself opens (or refreshes) the 24h window.
+      if (from) recordInbound(from, sentAtMs);
+      const classified = classify(text);
       decision = {
-        ...classify(text),
-        from: event.whatsappInboundMessage?.from || null,
+        ...classified,
+        dialogId: event.dialogId || event.inboxMessage?.dialogId || null,
+        conversationId: event.conversationId || null,
+        from,
         text,
-        action: 'STUB ONLY — no reply/forward sent (no YCLOUD_API_KEY wired)',
+        reply: null,
+        forward: null,
       };
+
+      // (a) Reply to the customer — free-form only inside the 24h window.
+      // The window is verified from the tracked last inbound of this sender;
+      // the message that just arrived counts, so a fresh inbound is in-window.
+      if (from && withinWindow(from, nowMs)) {
+        decision.reply = await sendWhatsApp({
+          kind: 'reply',
+          to: from,
+          body: replyText(classified.topic),
+          eventId,
+          topic: classified.topic,
+        });
+      } else {
+        decision.reply = {
+          status: 'skipped_outside_window',
+          error: 'No inbound from this sender within the last 24h; no approved template exists, so free-form text was NOT sent.',
+        };
+        appendJsonl(SENDS_LOG, {
+          at: new Date().toISOString(), event_id: eventId, kind: 'reply',
+          to: from, topic: classified.topic, body: replyText(classified.topic),
+          status: 'skipped_outside_window',
+          error: decision.reply.error,
+        });
+        console.warn(`[send] skipped reply -> ${from}: outside 24h window`);
+      }
+
+      // (b) Forward to staff for notas/folha. The staff recipient is also
+      // subject to the 24h window: the forward is only attempted when that
+      // staff number has messaged the business number within the last 24h
+      // (tracked in data/last_inbound.json). Otherwise it is logged as
+      // pending with the full text, so Daniel can send it manually, and it
+      // will go out automatically once an approved template exists.
+      if (classified.forward_to) {
+        const staff = classified.forward_to;
+        if (withinWindow(staff.to, nowMs)) {
+          decision.forward = await sendWhatsApp({
+            kind: 'forward',
+            to: staff.to,
+            body: forwardText(classified.topic, from, text),
+            eventId,
+            topic: classified.topic,
+          });
+        } else {
+          decision.forward = {
+            status: 'skipped_outside_window',
+            to: staff.to,
+            name: staff.name,
+            pending_text: forwardText(classified.topic, from, text),
+            error: `No inbound from ${staff.name} (${staff.to}) within the last 24h; no approved template exists, so the forward was NOT sent. Pending text logged here for manual sending.`,
+          };
+          appendJsonl(SENDS_LOG, {
+            at: new Date().toISOString(), event_id: eventId, kind: 'forward',
+            to: staff.to, topic: classified.topic,
+            body: decision.forward.pending_text,
+            status: 'skipped_outside_window',
+            error: decision.forward.error,
+          });
+          console.warn(`[send] skipped forward -> ${staff.to}: outside 24h window`);
+        }
+      }
+
+      // (c) Recalculo: no email from this receiver — log as pending-email.
+      if (classified.pending_email) {
+        decision.pending_email = {
+          ...classified.pending_email,
+          client_from: from,
+          client_text: text,
+          status: 'pending_manual_email',
+        };
+      }
+    } else if (type === 'inbox.message.created') {
+      const msg = event.inboxMessage;
+      decision = { topic: 'ignored', reason: `direction=${msg?.direction} actionable=${msg?.actionable} — only inbound+actionable messages are routed` };
     } else {
       decision = { topic: 'ignored', reason: `event type ${type} is tracked, no routing action` };
     }
-    appendJsonl(DECISIONS_LOG, { at: new Date().toISOString(), event_id: event?.id || null, bot_id: event?.botId || null, type, decision });
+    appendJsonl(DECISIONS_LOG, { at: new Date().toISOString(), event_id: eventId, bot_id: event?.botId || null, type, decision });
     console.log(`[decision] ${type} -> ${decision.topic} | ${decision.destination || decision.reason || ''}`);
   } catch (err) {
+    // Never crash on async processing — the 2xx was already sent.
     console.error('[error] async processing failed:', err);
   }
 }
@@ -180,7 +405,15 @@ function processEventAsync(event, meta) {
 const server = http.createServer((req, res) => {
   if (req.method === 'GET' && req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, service: 'pratic-ycloud-receiver', skeleton: true, signing_configured: Boolean(SIGNING_SECRET) }));
+    res.end(JSON.stringify({
+      ok: true,
+      service: 'pratic-ycloud-receiver',
+      version: '0.2.0',
+      skeleton: false,
+      outbound: true,
+      signing_configured: Boolean(SIGNING_SECRET),
+      outbound_configured: Boolean(API_KEY),
+    }));
     return;
   }
 
@@ -215,7 +448,7 @@ const server = http.createServer((req, res) => {
       // 2xx FAST — work happens async, after the response.
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true }));
-      setImmediate(() => processEventAsync(event, { signature_verified: sig.verified, dedupe_key: key }));
+      setImmediate(() => { processEventAsync(event, { signature_verified: sig.verified, dedupe_key: key }).catch((e) => console.error('[error] async processing failed:', e)); });
     });
     return;
   }

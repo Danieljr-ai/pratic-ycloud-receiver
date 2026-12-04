@@ -1,36 +1,70 @@
-# Pratic Contabilidade — YCloud WhatsApp receiver (skeleton, v0.1.0)
+# Pratic Contabilidade — YCloud WhatsApp receiver (v0.2.0)
 
-Receives YCloud External Agent webhook events for the Pratic WhatsApp channel
-(+55 98 99152-8900, WABA 331166184833907, Connected in YCloud) and logs a
-routing-decision stub. **It does not call YCloud yet and sends nothing** —
-no WhatsApp reply, no forward, no email.
+Receives YCloud **plain-webhook** events for the Pratic WhatsApp channel
+(+55 98 99152-8900, WABA 331166184833907, Connected in YCloud), replies to
+the customer and forwards to staff via the YCloud Messages API.
+
+**No External Agent.** The External Agent path requires YCloud Pro
+(US$89/month annual) and was declined on 2026-12-04. This receiver uses
+the free path: webhook endpoint `POST /v2/webhookEndpoints` with events
+`whatsapp.inbound_message.received` + `whatsapp.message.updated`, and
+sends via `POST /v2/whatsapp/messages`. It does not send email.
 
 ## What it does
 
 - `POST /webhook/ycloud` — YCloud events. Verifies `YCloud-Signature`
   (`t=<unix>,s=<hex>`, HMAC-SHA256 over `<timestamp>.<raw body>` with
   `YCLOUD_SIGNING_SECRET`, 5-minute tolerance, constant-time compare).
-  Returns `2xx` immediately, then processes async.
-- `GET /health` — `{"ok":true, ...}`.
+  Returns `2xx` immediately, then processes async. A send failure never
+  crashes the webhook and never changes the 2xx already sent.
+- `GET /health` — `{"ok":true, "version":"0.2.0", "signing_configured":...,
+  "outbound_configured":...}`.
 - Dedupe by `(botId, event.id)`, persisted in `data/dedupe.json`
-  (last 10k keys). Duplicates return `200 {"duplicate":true}` and are not
-  re-processed.
+  (last 10k keys). Duplicates return `200 {"duplicate":true}` and are
+  never re-processed — so a repeated delivery can never send twice.
 - Events are appended to `data/events.jsonl`; routing decisions to
-  `data/decisions.jsonl`.
-- Only `inbox.message.created` with `direction=inbound` and
-  `actionable=true` is classified (also handles the plain-webhook shape
-  `whatsapp.inbound_message.received`). Outbound/other events are logged
-  and ignored.
+  `data/decisions.jsonl`; **every send attempt to `data/sends.jsonl`**
+  (kind, recipient, topic, status `sent` / `skipped_*` / `failed`,
+  HTTP status, YCloud message id or error).
+- Last inbound message per sender is tracked in
+  `data/last_inbound.json` (see "24h window" below).
+- Handles `whatsapp.inbound_message.received` and, for compatibility,
+  `inbox.message.created` (inbound + actionable only). Other events are
+  logged and ignored.
 
-### Routing stub (confirmed by Daniel, 2026-12-04)
+### Routing and exact texts (confirmed by Daniel, 2026-12-04)
 
-| Text contains | Topic | Destination (stub only) |
-|---|---|---|
-| certificado, e-CPF, e-CNPJ | `certificado` | Manual: grupo WhatsApp "Pratic Certificados" — ask CPF/CNPJ + A1 1/2 anos, Virttual price, documents; group send stays manual in the app (YCloud API cannot post to a pre-existing group) |
-| nota fiscal / emitir nota / NF-e | `notas` | Liana — WhatsApp +55 98 99130-0018 |
-| folha / rescisão / férias / INSS / FGTS / pró-labore / salário / holerite | `folha` | Sol — WhatsApp +55 98 98869-3785 |
-| recalc... / guia / DARF | `recalculo_guia` | email praticcontabilidade@hotmail.com — **log only, receiver sends no email** |
-| anything else | `outro` | none — ask for more details, no auto-forward |
+| Text contains | Topic | Customer reply (pt-BR) | Forward |
+|---|---|---|---|
+| certificado, e-CPF, e-CNPJ | `certificado` | Asks CPF or CNPJ and A1 for 1 or 2 years; gives A1 (arquivo, 1 ano) prices e-CPF R$150 and e-CNPJ R$230. **Never offers CNPJ A3 3-year** (not sold). | None — documents step is manual to the "Pratic Certificados" group (see below) |
+| nota fiscal / emitir nota / NF-e | `notas` | Confirms receipt, says it was forwarded to Liana | Liana — WhatsApp +55 98 99130-0018, prefixed `Pratic — novo pedido de nota fiscal`, quoting the original message |
+| folha / rescisão / férias / INSS / FGTS / pró-labore / salário / holerite | `folha` | Confirms receipt, says it was forwarded to Sol | Sol — WhatsApp +55 98 98869-3785, prefixed `Pratic — nova solicitação de folha de pagamento`, quoting the original message |
+| recalc... / guia / DARF | `recalculo_guia` | Confirms receipt, says the office registered it and will return the recalculated guide | None — logged as `pending_manual_email` to praticcontabilidade@hotmail.com. **The receiver sends no email (no SMTP).** |
+| anything else | `outro` | Asks for more details so it can route to the right person | None |
+
+Exact reply/forward strings live in `replyText()` / `forwardText()` in
+`server.js`.
+
+### The 24h window (important)
+
+Meta allows free-form WhatsApp text only within 24 hours of the
+recipient's last message to the business number. **No message templates
+exist yet**, so:
+
+- **Customer reply:** allowed — the inbound message that just arrived
+  opens/refreshes that customer's window, and the receiver records it
+  in `data/last_inbound.json` before checking. A stale/replayed inbound
+  older than 24h is logged as `skipped_outside_window` and not sent.
+- **Staff forward (Liana/Sol):** the forward is only attempted when
+  that staff number has messaged the business number within the last
+  24h (tracked in `data/last_inbound.json`). Otherwise it is logged as
+  `skipped_outside_window` **with the full pending forward text in
+  `data/sends.jsonl`**, so Daniel can send it manually. In practice
+  this means staff forwards will usually be skipped until either the
+  staff member messages the business number or an approved template is
+  created for staff notifications. This is a known limitation, not a bug.
+- If `YCLOUD_API_KEY` is unset, all sends are logged as
+  `skipped_no_api_key` and nothing is attempted.
 
 ## Run
 
@@ -38,7 +72,7 @@ Node >= 18, stdlib only, no dependencies to install.
 
 ```bash
 cd ~/workspace/goals/whatsapp-connection/receiver
-YCLOUD_SIGNING_SECRET=<secret> PORT=8787 node server.js
+YCLOUD_SIGNING_SECRET=<secret> YCLOUD_API_KEY=<key> PORT=8787 node server.js
 # or: cp .env.example .env  (fill it in; never commit real values)
 # health check:
 curl http://127.0.0.1:8787/health
@@ -48,72 +82,80 @@ curl http://127.0.0.1:8787/health
 
 | Var | Required | Notes |
 |---|---|---|
-| `YCLOUD_SIGNING_SECRET` | yes in production | From the External Agent details page in YCloud console (AI Agent > External Agent). If unset, events are accepted but marked `signature_verified:false` — test mode only. |
-| `YCLOUD_API_KEY` | **not used yet** | YCloud account API key (Developers > API key in console; needs 2FA to reveal). Needed for the next step: reply `POST https://api.ycloud.com/v2/inbox/dialogs/{dialogId}/messages` (`X-API-Key` header, body `{botId, message:{type:"text", text:{body:"..."}}}`) and forward `POST https://api.ycloud.com/v2/whatsapp/messages` `{from:"5598991528900", to:"55989...", type:"text", text:{body:"..."}}`. |
-| `YCLOUD_BOT_ID` | **not used yet** | Generated by YCloud when the External Agent is created. Needed in the reply body. |
+| `YCLOUD_SIGNING_SECRET` | yes in production | Returned as `secret` when the webhook endpoint is created (`POST /v2/webhookEndpoints`). If unset, events are accepted but marked `signature_verified:false` — test mode only. |
+| `YCLOUD_API_KEY` | yes to send | YCloud account API key (Developers > API key in console; needs 2FA to reveal). Sent as `X-API-Key` on `POST /v2/whatsapp/messages`. If unset, sends are logged as skipped. |
+| `YCLOUD_API_BASE` | no (default `https://api.ycloud.com`) | Override only for local tests against a mock server. |
+| `YCLOUD_BOT_ID` | **not used** | Only for the External Agent path, which is not in use. |
 | `PORT` | no (default 8787) | |
 | `HOST` | no (default 0.0.0.0) | |
 | `DATA_DIR` | no (default `./data`) | |
 
-No real secret is stored anywhere in this folder. Test runs used the fake
-secret `test-secret-123`; test logs were cleared after testing.
+No real secret is stored anywhere in this folder. Tests used fake values
+only (`test-secret-123`, `fake-test-key-NOT-REAL`) and test data lives in
+`/tmp`, not in `data/`.
 
-## Tests run (2026-12-04, local, fake signed payloads)
+## Tests run (2026-12-04, local, fake signed payloads + mocked YCloud API)
 
-All passed:
+Test script: `/tmp/test_receiver.mjs` (mock YCloud on 127.0.0.1, receiver
+on 127.0.0.1:18787, fake key/secret). **No real WhatsApp message was
+sent.** All 23 checks passed:
 
-1. Valid signature + "Preciso emitir uma nota fiscal" → `200`, decision `notas → Liana`.
-2. Same event re-sent → `200 {"duplicate":true}`, not re-processed.
-3. Wrong secret, current timestamp → `401 {"error":"signature mismatch"}`.
-4. Stale timestamp (`t=123`) → `401` (outside 5-min tolerance).
-5. Missing `YCloud-Signature` header → `401`.
-6. "folha de pagamento e FGTS" → `folha → Sol`; "certificado digital e-CNPJ A1" → `certificado → manual group`; "recalcular a guia DARF" → `recalculo_guia → email (log only)`; outbound message → ignored.
-7. `GET /health` → `200 {"ok":true, "skeleton":true, "signing_configured":true}`.
+1. `GET /health` → `outbound_configured:true, signing_configured:true`.
+2. Valid signature + "Preciso emitir uma nota fiscal" → `200`; mock
+   received exactly 2 sends: reply to the customer (5598988887777,
+   names Liana / nota fiscal, `from: 5598991528900`, `X-API-Key` header
+   present) and forward to Liana (5598991300018, prefixed
+   `Pratic — novo pedido...`, quoting the original). Both logged in
+   `sends.jsonl` as `sent` with mock message ids.
+3. Same event re-sent → `200 {"duplicate":true}`, no second send.
+4. Bad signature → `401`.
+5. "Quero um certificado digital e-CNPJ A1" → `200`, exactly 1 more
+   send (reply only): asks CPF ou CNPJ and A1 1 ou 2 anos, gives
+   e-CPF A1 R$150 and e-CNPJ A1 R$230, does **not** mention 3 anos;
+   decision flags the manual "Pratic Certificados" group step.
+6. Stale inbound (sendTime 25h ago) → `200` on the webhook, but reply
+   logged `skipped_outside_window`, no send attempted.
+7. "Preciso recalcular a guia DARF" → `200`, exactly 1 more send
+   (reply only); decision logs `pending_manual_email` to
+   praticcontabilidade@hotmail.com; no SMTP attempted.
+8. Separate run (`/tmp/test_folha.mjs`): "folha de pagamento e FGTS" →
+   reply to the customer + forward to Sol (5598988693785), 2 sends.
 
-## Public HTTPS URL — feasibility (tested 2026-12-04)
+## Deployment (live)
 
-**No stable public URL works from this VM yet. Do not register a webhook URL in YCloud until this is solved.**
+- Render service `pratic-ycloud-receiver`
+  (https://pratic-ycloud-receiver.onrender.com), free plan, from GitHub
+  `Danieljr-ai/pratic-ycloud-receiver` (branch `main`).
+- Webhook endpoint (YCloud API, id `6b13206ac90cac277d8653f7`, status
+  `active`): `https://pratic-ycloud-receiver.onrender.com/webhook/ycloud`,
+  events `whatsapp.inbound_message.received` + `whatsapp.message.updated`.
+- Env vars set on Render: `YCLOUD_API_KEY`, `YCLOUD_SIGNING_SECRET`.
+  Health reports `signing_configured:true`.
+- See `DEPLOY_RENDER.md` for the deploy steps.
 
-- `cloudflared` (latest linux-amd64, downloaded OK, 20.7 MB, in `bin/`):
-  segfaults on every run in this VM (`Segmentation fault`, exit 139),
-  including `--version`. Unusable here as-is.
-- `localtunnel` (npx, Node — installs fine): starts but never prints a URL;
-  `https://localtunnel.me/` is unreachable from this VM (curl exit 000),
-  so the tunnel never connects.
-- `ssh -R` to localhost.run: outbound SSH is blocked by the egress proxy
-  (`Connection reset by 198.19.0.1:3128`).
-- The VM has no inbound public IP/hostname of its own (egress IP seen is a
-  proxy IPv6 address, not a listening address), and no systemd user bus /
-  linger for a user service (system systemd exists, root access works, but
-  units under `/etc/systemd/system/` are outside `~` and would not survive
-  a VM replacement).
+## Remaining limits
 
-### What production needs
-
-1. A host that is actually always-on with a stable public HTTPS endpoint —
-   e.g. a small VPS / Fly.io / Render / Railway app running this receiver
-   behind a real domain + TLS, or a managed Cloudflare Tunnel created from
-   a machine where `cloudflared` runs. A free random tunnel URL
-   (`*.trycloudflare.com` / `*.loca.lt`) changes on every restart, so it is
-   only good for a one-off test, never for the YCloud webhook registration.
-2. The receiver kept running as a service there (systemd unit / platform
-   process), with secrets as environment variables, never in files.
-3. Then, in the YCloud console: create the External Agent
-   (AI Agent > Create Agent > External Agent) with that webhook URL, copy
-   `botId` + signing secret, and assign the number +55 98 99152-8900 to it
-   (WhatsApp Manager > WhatsApp accounts > Inbox > Assignment, Priority 3).
-
-## Still missing (next steps)
-
-1. Public HTTPS host for this receiver (see above).
-2. Real `YCLOUD_SIGNING_SECRET` + `YCLOUD_BOT_ID` from the External Agent
-   created in the YCloud console, and the account `YCLOUD_API_KEY`
-   (Developers > API key; 2FA required to reveal).
-3. Outbound wiring in `server.js`: reply via the Inbox API, forward to
-   Liana/Sol via the Messages API, and the Daniel notification + end-of-day
-   summary (destination to confirm). Email forwarding for recálculo is
-   deliberately out of this receiver for now.
-4. Approved WhatsApp templates for messages outside the 24h customer-service
-   window (free-form text only works inside it), and a YCloud wallet top-up
-   check — wallet showed 0 USD; sends may fail with `BALANCE_INSUFFICIENT`.
-5. End-to-end test with a controlled number before going live.
+1. **24h window / templates:** free-form replies and staff forwards
+   outside the 24h window need an approved template. None exists yet.
+   Create one in YCloud (`POST /v2/whatsapp/templates`, wait for
+   `APPROVED`) for staff notifications and for out-of-window customer
+   replies. Until then, skipped sends are visible in `sends.jsonl`.
+2. **Free-plan sleep / ephemeral disk (Render):** the service sleeps
+   after 15 minutes without traffic (~1 min to wake) and `data/` is
+   lost on every restart/redeploy — dedupe, send logs and
+   last-inbound tracking reset. For production, use the Starter plan
+   (US$7/month, never sleeps) plus external storage for dedupe/logs.
+   A duplicate delivery after a restart could re-send.
+3. **Certificate group is manual:** the YCloud API cannot post to the
+   pre-existing WhatsApp group "Pratic Certificados". After the client
+   sends documents, someone must forward them in the WhatsApp Business
+   app. With CNH, issuance is by videoconference; without CNH, in
+   person at Cohab or Cohafuma (or a location the client needs).
+4. **Recálculo email is manual:** the receiver only logs
+   `pending_manual_email`. Sending that email needs a separate step
+   (Muse / Daniel, from praticcontabilidade@hotmail.com).
+5. **Wallet:** the YCloud wallet showed 0 USD on 2026-12-04. Meta
+   charges per delivered message; sends may fail with
+   `BALANCE_INSUFFICIENT` until the wallet is topped up.
+6. **End-to-end test with a controlled number** before going live, and
+   verify the app (Coexistence) still shows the conversation.

@@ -1,0 +1,33 @@
+# Pratic Contabilidade — YCloud WhatsApp webhook receiver
+# Blueprint do Render (Infrastructure as Code).
+# O repositorio Git deve ter ESTA pasta como raiz (server.js, package.json
+# e este render.yaml na raiz do repo). Ver DEPLOY_RENDER.md.
+#
+# Plano free (custo zero) — com as limitacoes documentadas em DEPLOY_RENDER.md:
+#   - o servico "dorme" apos 15 min sem trafego e demora ~1 min para acordar;
+#   - o filesystem e efemero: data/ (logs e dedupe.json) some a cada
+#     restart/redeploy — dedupe e logs NAO sobrevivem no plano free.
+# Para producao seria (pago, ~US$ 7/mes no plano Starter) nunca dorme.
+
+services:
+  - type: web
+    name: pratic-ycloud-receiver
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      # Segredos: sync: false = NAO ficam no git. O Render pede o valor
+      # na primeira instalacao do Blueprint (e podem ser alterados depois
+      # em Environment, no painel do servico).
+      - key: YCLOUD_SIGNING_SECRET
+        sync: false
+      # Declaradas ja para a proxima etapa (ligar as chamadas de API no
+      # server.js). O esqueleto atual so le YCLOUD_SIGNING_SECRET.
+      - key: YCLOUD_API_KEY
+        sync: false
+      - key: YCLOUD_BOT_ID
+        sync: false

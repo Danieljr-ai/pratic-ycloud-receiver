@@ -1,0 +1,9 @@
+# Logs e estado local — NAO vao para o Git nem para o Render.
+# (No Render o filesystem e efemero de qualquer forma: ver DEPLOY_RENDER.md.)
+data/
+node_modules/
+.env
+.env.*
+!.env.example
+# Binario local de tunel usado so nos testes — nao commitar.
+bin/

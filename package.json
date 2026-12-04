@@ -1,0 +1,1 @@
+{"description":"Skeleton webhook receiver for Pratic Contabilidade YCloud WhatsApp External Agent. Stdlib only, no dependencies.","engines":{"node":">=18"},"main":"server.js","name":"pratic-ycloud-receiver","scripts":{"start":"node server.js"},"version":"0.1.0"}

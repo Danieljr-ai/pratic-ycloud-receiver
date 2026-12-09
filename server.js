@@ -1,4 +1,4 @@
-// Pratic Contabilidade — YCloud WhatsApp webhook receiver (v0.2.1)
+// Pratic Contabilidade — YCloud WhatsApp webhook receiver (v0.3.0)
 // Node.js, stdlib only (no dependencies). No credentials in this file.
 // Receives plain-webhook YCloud events (NO External Agent — External Agent
 // requires YCloud Pro US$89/mo; Daniel chose the free webhook+API path on
@@ -42,6 +42,7 @@ const DECISIONS_LOG = path.join(DATA_DIR, 'decisions.jsonl');
 const SENDS_LOG = path.join(DATA_DIR, 'sends.jsonl');
 const DEDUPE_FILE = path.join(DATA_DIR, 'dedupe.json');
 const LAST_INBOUND_FILE = path.join(DATA_DIR, 'last_inbound.json');
+const INBOUND_SUMMARY_LOG = path.join(DATA_DIR, 'inbound_summary.jsonl');
 
 if (!SIGNING_SECRET) {
   console.warn('[warn] YCLOUD_SIGNING_SECRET is not set — signatures will NOT be verified. Set it before production use.');
@@ -203,6 +204,56 @@ function extractInboundTs(event, fallbackMs) {
   return Number.isFinite(ms) ? ms : fallbackMs;
 }
 
+// --- daily-summary capture (v0.3.0) ------------------------------------------
+// Daniel approved on 2026-12-09 that the daily WhatsApp summary use YCloud
+// (new messages only) instead of the blocked WhatsApp Web session. The
+// YCloud API has no endpoint to list recent inbound messages across
+// contacts (GET /v2/whatsapp/messages is outbound only; Inbox dialogs need
+// a specific contact filter / dialogId), and Render's free disk is
+// ephemeral — so each new inbound message is emitted as ONE structured
+// stdout line prefixed [inbound-summary]. Render retains service logs
+// outside the instance, and the daily job reads them back through the
+// Render logs API (GET /v1/logs) for the last 24h. The same record is
+// appended to data/inbound_summary.jsonl as a local backup.
+function extractInboundType(event) {
+  return event?.whatsappInboundMessage?.type
+    || event?.inboxMessage?.inbound?.type
+    || (extractInboundText(event) ? 'text' : null);
+}
+function extractInboundCaption(event) {
+  const m = event?.whatsappInboundMessage;
+  return m?.image?.caption || m?.video?.caption || m?.document?.caption || null;
+}
+function extractSenderName(event) {
+  const m = event?.whatsappInboundMessage;
+  return m?.customerProfile?.name || m?.contact?.name || m?.profile?.name
+    || m?.senderName || event?.inboxMessage?.customerProfile?.name || null;
+}
+function extractMessageId(event) {
+  const m = event?.whatsappInboundMessage;
+  return m?.id || m?.wamid || m?.messageId
+    || event?.inboxMessage?.id || null;
+}
+function logInboundSummary({ event, eventId, from, text, topic, sentAtMs }) {
+  const record = {
+    v: 1,
+    at: new Date(sentAtMs).toISOString(),
+    received_at: new Date().toISOString(),
+    from,
+    name: extractSenderName(event),
+    topic: topic || 'outro',
+    type: extractInboundType(event) || 'text',
+    text: text ? String(text).slice(0, 2000) : null,
+    caption: extractInboundCaption(event),
+    event_id: eventId || null,
+    message_id: extractMessageId(event),
+  };
+  // Single-line JSON on stdout: this is the durable copy (Render logs).
+  console.log(`[inbound-summary] ${JSON.stringify(record)}`);
+  try { appendJsonl(INBOUND_SUMMARY_LOG, record); } catch { /* stdout copy already emitted */ }
+  return record;
+}
+
 // --- outbound: YCloud Messages API -------------------------------------------
 // POST {API_BASE}/v2/whatsapp/messages, header X-API-Key, body
 // {from:"5598991528900", to:"<E.164>", type:"text", text:{body:"..."}}.
@@ -332,6 +383,10 @@ async function processEventAsync(event, meta) {
       // The inbound message itself opens (or refreshes) the 24h window.
       if (from) recordInbound(from, sentAtMs);
       const classified = classify(text);
+      // Daily-summary capture: structured stdout line, read back via the
+      // Render logs API. Logged before any reply/forward attempt so a
+      // send failure (e.g. the known 403) never loses the record.
+      logInboundSummary({ event, eventId, from, text, topic: classified.topic, sentAtMs });
       decision = {
         ...classified,
         dialogId: event.dialogId || event.inboxMessage?.dialogId || null,
@@ -411,6 +466,22 @@ async function processEventAsync(event, meta) {
           status: 'pending_manual_email',
         };
       }
+    } else if (
+      !inboundText && inboundFrom && inboundFrom !== BUSINESS_FROM
+      && (type === 'whatsapp.inbound_message.received'
+        || type === 'whatsapp.smb.history'
+        || type === 'whatsapp.smb.message.created')
+      && ['image', 'audio', 'video', 'document', 'sticker', 'location', 'contacts'].includes(extractInboundType(event))
+    ) {
+      // Non-text inbound (media/audio/etc.): capture for the daily summary
+      // only. No reply/forward behavior change — media was never answered.
+      const sentAtMs = extractInboundTs(event, nowMs);
+      if (inboundFrom) recordInbound(inboundFrom, sentAtMs);
+      logInboundSummary({
+        event, eventId, from: inboundFrom, text: null,
+        topic: classify(extractInboundCaption(event) || '').topic, sentAtMs,
+      });
+      decision = { topic: 'ignored', reason: `non-text inbound (${extractInboundType(event)}) captured for daily summary, no reply sent` };
     } else if (type === 'whatsapp.smb.history' || type === 'whatsapp.smb.message.created') {
       // Not a customer inbound: progress-only smb.history chunk (no
       // whatsappInboundMessage), an outbound chunk (carries whatsappMessage
@@ -446,9 +517,10 @@ const server = http.createServer((req, res) => {
     res.end(JSON.stringify({
       ok: true,
       service: 'pratic-ycloud-receiver',
-      version: '0.2.1',
+      version: '0.3.0',
       skeleton: false,
       outbound: true,
+      inbound_summary_log: true,
       signing_configured: Boolean(SIGNING_SECRET),
       outbound_configured: Boolean(API_KEY),
     }));

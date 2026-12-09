@@ -1,4 +1,4 @@
-# Pratic Contabilidade — YCloud WhatsApp receiver (v0.2.1)
+# Pratic Contabilidade — YCloud WhatsApp receiver (v0.3.0)
 
 Receives YCloud **plain-webhook** events for the Pratic WhatsApp channel
 (+55 98 99152-8900, WABA 331166184833907, Connected in YCloud), replies to
@@ -18,7 +18,7 @@ sends via `POST /v2/whatsapp/messages`. It does not send email.
   `YCLOUD_SIGNING_SECRET`, 5-minute tolerance, constant-time compare).
   Returns `2xx` immediately, then processes async. A send failure never
   crashes the webhook and never changes the 2xx already sent.
-- `GET /health` — `{"ok":true, "version":"0.2.1", "signing_configured":...,
+- `GET /health` — `{"ok":true, "version":"0.3.0", "signing_configured":...,
   "outbound_configured":...}`.
 - Dedupe by `(botId, event.id)`, persisted in `data/dedupe.json`
   (last 10k keys). Duplicates return `200 {"duplicate":true}` and are
@@ -99,6 +99,22 @@ exist yet**, so:
   created for staff notifications. This is a known limitation, not a bug.
 - If `YCLOUD_API_KEY` is unset, all sends are logged as
   `skipped_no_api_key` and nothing is attempted.
+
+### v0.3.0 — daily-summary capture (2026-12-09)
+
+Daniel approved using YCloud (new messages only) for the daily WhatsApp
+summary instead of the blocked WhatsApp Web session. The YCloud API
+cannot list recent inbound messages across contacts
+(`GET /v2/whatsapp/messages` is outbound only; Inbox dialogs require a
+specific contact filter/dialogId), and Render's free disk is ephemeral,
+so every new inbound message (text or media/audio/etc.) is emitted as
+one structured stdout line prefixed `[inbound-summary]` with JSON
+{at, received_at, from, name, topic, type, text, caption, event_id,
+message_id}, also appended to `data/inbound_summary.jsonl`. The daily
+job reads the last 24h back through the Render logs API
+(`GET /v1/logs?ownerId=tea-d8s449j7uimc73ftvma0&resource=srv-dc9hkg2vcj2c73a087o0`).
+No history, no groups, nothing before this version is captured.
+Reply/forward behavior is unchanged.
 
 ## Run
 

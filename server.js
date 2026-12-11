@@ -1,4 +1,4 @@
-// Pratic Contabilidade — YCloud WhatsApp webhook receiver (v0.3.0)
+// Pratic Contabilidade — YCloud WhatsApp webhook receiver (v0.4.0)
 // Node.js, stdlib only (no dependencies). No credentials in this file.
 // Receives plain-webhook YCloud events (NO External Agent — External Agent
 // requires YCloud Pro US$89/mo; Daniel chose the free webhook+API path on
@@ -204,7 +204,7 @@ function extractInboundTs(event, fallbackMs) {
   return Number.isFinite(ms) ? ms : fallbackMs;
 }
 
-// --- daily-summary capture (v0.3.0) ------------------------------------------
+// --- daily-summary capture (v0.3.0, audio media added in v0.4.0) --------------
 // Daniel approved on 2026-12-09 that the daily WhatsApp summary use YCloud
 // (new messages only) instead of the blocked WhatsApp Web session. The
 // YCloud API has no endpoint to list recent inbound messages across
@@ -215,6 +215,12 @@ function extractInboundTs(event, fallbackMs) {
 // outside the instance, and the daily job reads them back through the
 // Render logs API (GET /v1/logs) for the last 24h. The same record is
 // appended to data/inbound_summary.jsonl as a local backup.
+// v0.4.0: for audio messages the record also carries the media id/link
+// (whatsappInboundMessage.audio: {id, link, mime_type, sha256, voice}),
+// so the daily job can download the file and transcribe it locally.
+// The media link is downloadable with the YCloud API key for 30 days;
+// the media id itself is usable for ~7 days. No transcription happens
+// here (Node, no whisper) — transcription runs in the daily job.
 function extractInboundType(event) {
   return event?.whatsappInboundMessage?.type
     || event?.inboxMessage?.inbound?.type
@@ -234,7 +240,25 @@ function extractMessageId(event) {
   return m?.id || m?.wamid || m?.messageId
     || event?.inboxMessage?.id || null;
 }
+// Audio media info for transcription (v0.4.0). YCloud puts the media
+// object at whatsappInboundMessage.audio = {id, link, mime_type, sha256,
+// voice} for inbound audio (docs: "Inbound Audio message" — audio.link
+// downloadable with X-API-Key within 30 days). The External Agent shape
+// carries the same under inboxMessage.inbound.content.audio. Returns
+// nulls when the event has no audio object.
+function extractMediaInfo(event) {
+  const a = event?.whatsappInboundMessage?.audio
+    || event?.inboxMessage?.inbound?.content?.audio
+    || null;
+  if (!a || typeof a !== 'object') return { media_id: null, media_link: null, mime_type: null };
+  return {
+    media_id: typeof a.id === 'string' ? a.id : null,
+    media_link: typeof a.link === 'string' ? a.link : null,
+    mime_type: typeof a.mime_type === 'string' ? a.mime_type : null,
+  };
+}
 function logInboundSummary({ event, eventId, from, text, topic, sentAtMs }) {
+  const media = extractMediaInfo(event);
   const record = {
     v: 1,
     at: new Date(sentAtMs).toISOString(),
@@ -247,6 +271,9 @@ function logInboundSummary({ event, eventId, from, text, topic, sentAtMs }) {
     caption: extractInboundCaption(event),
     event_id: eventId || null,
     message_id: extractMessageId(event),
+    media_id: media.media_id,
+    media_link: media.media_link,
+    mime_type: media.mime_type,
   };
   // Single-line JSON on stdout: this is the durable copy (Render logs).
   console.log(`[inbound-summary] ${JSON.stringify(record)}`);
@@ -517,7 +544,7 @@ const server = http.createServer((req, res) => {
     res.end(JSON.stringify({
       ok: true,
       service: 'pratic-ycloud-receiver',
-      version: '0.3.0',
+      version: '0.4.0',
       skeleton: false,
       outbound: true,
       inbound_summary_log: true,

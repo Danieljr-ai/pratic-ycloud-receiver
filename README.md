@@ -1,4 +1,4 @@
-# Pratic Contabilidade — YCloud WhatsApp receiver (v0.3.0)
+# Pratic Contabilidade — YCloud WhatsApp receiver (v0.4.0)
 
 Receives YCloud **plain-webhook** events for the Pratic WhatsApp channel
 (+55 98 99152-8900, WABA 331166184833907, Connected in YCloud), replies to
@@ -18,7 +18,7 @@ sends via `POST /v2/whatsapp/messages`. It does not send email.
   `YCLOUD_SIGNING_SECRET`, 5-minute tolerance, constant-time compare).
   Returns `2xx` immediately, then processes async. A send failure never
   crashes the webhook and never changes the 2xx already sent.
-- `GET /health` — `{"ok":true, "version":"0.3.0", "signing_configured":...,
+- `GET /health` — `{"ok":true, "version":"0.4.0", "signing_configured":...,
   "outbound_configured":...}`.
 - Dedupe by `(botId, event.id)`, persisted in `data/dedupe.json`
   (last 10k keys). Duplicates return `200 {"duplicate":true}` and are
@@ -115,6 +115,22 @@ job reads the last 24h back through the Render logs API
 (`GET /v1/logs?ownerId=tea-d8s449j7uimc73ftvma0&resource=srv-dc9hkg2vcj2c73a087o0`).
 No history, no groups, nothing before this version is captured.
 Reply/forward behavior is unchanged.
+
+### v0.4.0 — audio media capture for transcription (2026-12-11, not yet deployed)
+
+For audio messages the `[inbound-summary]` record now also carries
+`media_id`, `media_link` and `mime_type` taken from
+`whatsappInboundMessage.audio` (`{id, link, mime_type, sha256, voice}`).
+The daily job downloads the file (YCloud media link, `X-API-Key`, valid
+30 days) and transcribes it locally with faster-whisper (pt-BR) — see
+`../transcribe-audios.py`. No transcription happens in the receiver.
+Audio received before this deploy has no media id/link stored anywhere
+(v0.3.0 records, Render logs and the YCloud API cannot recover the file
+from the message id alone — verified 2026-12-11: `GET
+/v2/whatsapp/messages/{inbound-id}` returns 404, media download by
+message id returns 400, Inbox dialog list needs an undocumented contact
+filter and an External Agent), so transcription only works for audios
+received after the v0.4.0 deploy. Reply/forward behavior is unchanged.
 
 ## Run
 
